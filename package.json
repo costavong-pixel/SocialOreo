@@ -30,7 +30,7 @@
     "@react-pdf/renderer": "^4.5.1",
     "@tailwindcss/postcss": "4.3.3",
     "autoprefixer": "10.5.4",
-    "next": "16.3.6",
+    "next": "16.4.6",
     "openai": "latest",
     "postcss": "8.5.23",
     "prisma": "^6.19.3",
@@ -40,9 +40,9 @@
     "zod": "latest"
   },
   "devDependencies": {
+    "@playwright/test": "1.51.1",
     "@testing-library/jest-dom": "latest",
     "@testing-library/react": "latest",
-    "@playwright/test": "1.51.1",
     "@types/node": "latest",
     "@types/react": "latest",
     "@types/react-dom": "latest",
