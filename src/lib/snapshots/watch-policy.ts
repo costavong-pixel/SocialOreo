@@ -24,8 +24,10 @@ export function watchProviderCostEstimate(platform: string, reelLimit: number): 
 }
 
 export function watchCaptureKey(monitorId: string, captureAt: Date, cadenceHours: number): string {
-  const cadenceWindow = Math.floor(captureAt.getTime() / (cadenceHours * 60 * 60 * 1000));
-  return `${monitorId}:${cadenceHours}:${cadenceWindow}`;
+  // Bind the idempotency key to the scheduled occurrence, not a broad time
+  // bucket. A refunded failed capture must get a new key on its next retry,
+  // while duplicate workers for the same due occurrence still share one key.
+  return `${monitorId}:${cadenceHours}:${captureAt.getTime()}`;
 }
 
 export function sanitizedWatchError(error: unknown): string {

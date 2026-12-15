@@ -15,14 +15,13 @@ export type VariantShape = {
   variantLocale: string;
 };
 
-export function VariantEditor({ postExternalId, variants }: { postExternalId: string; variants: VariantShape[] }) {
-  const first = variants[0];
+export function VariantEditor({ postExternalId, variant }: { postExternalId: string; variant: VariantShape }) {
   const router = useRouter();
-  const [title, setTitle] = useState(first?.title ?? "");
-  const [caption, setCaption] = useState(first?.caption ?? "");
-  const [hashtags, setHashtags] = useState((first?.hashtags ?? []).join(", "));
-  const [cta, setCta] = useState(first?.cta ?? "");
-  const [isFinal, setIsFinal] = useState(first?.isFinal ?? false);
+  const [title, setTitle] = useState(variant.title);
+  const [caption, setCaption] = useState(variant.caption ?? "");
+  const [hashtags, setHashtags] = useState(variant.hashtags.join(", "));
+  const [cta, setCta] = useState(variant.cta ?? "");
+  const [isFinal, setIsFinal] = useState(variant.isFinal);
   const [result, setResult] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -33,6 +32,7 @@ export function VariantEditor({ postExternalId, variants }: { postExternalId: st
       const hashtagList = hashtags.split(",").map((tag) => tag.trim()).filter(Boolean);
       const outcome = await m2UpdateVariant({
         postRequestExternalId: postExternalId,
+        variantId: variant.id,
         title,
         caption,
         hashtags: hashtagList,
@@ -50,7 +50,7 @@ export function VariantEditor({ postExternalId, variants }: { postExternalId: st
 
   return (
     <div className="mt-3 grid gap-3 rounded-2xl border border-white/10 bg-white/[0.02] p-4">
-      <p className="text-xs font-extrabold uppercase tracking-wide text-[var(--social-blue)]">Edit variant ({first?.platform ?? "instagram"})</p>
+      <p className="text-xs font-extrabold uppercase tracking-wide text-[var(--social-blue)]">Edit variant ({variant.platform})</p>
       <label className="grid gap-1 text-xs font-bold text-white/60" htmlFor={`title-${postExternalId}`}>
         Title
         <input id={`title-${postExternalId}`} value={title} onChange={(e) => setTitle(e.target.value)} className="w-full rounded-2xl border border-white/15 bg-white/5 px-3 py-2 text-sm text-white" />
@@ -77,18 +77,7 @@ export function VariantEditor({ postExternalId, variants }: { postExternalId: st
         </button>
         {result ? <p role="status" className="text-sm text-white/70">{result}</p> : null}
       </div>
-      {variants.length > 0 ? (
-        <div className="border-t border-white/10 pt-2">
-          <p className="text-xs font-bold text-white/50">Current variants returned:</p>
-          {variants.map((variant) => (
-            <p key={variant.id} className="mt-1 text-xs text-white/60">
-              {variant.platform} · {variant.isFinal ? "FINAL" : "draft"} · <code>{variant.title}</code>
-            </p>
-          ))}
-        </div>
-      ) : (
-        <p className="text-xs text-white/50">No variants returned yet.</p>
-      )}
+      <p className="border-t border-white/10 pt-2 text-xs text-white/60">{variant.isFinal ? "This platform variant is final." : "This platform variant still needs review."}</p>
     </div>
   );
 }

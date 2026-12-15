@@ -19,6 +19,7 @@ const mocks = vi.hoisted(() => {
     },
     creditTransaction: { findUnique: vi.fn(), create: vi.fn() },
     auditEvent: { create: vi.fn() },
+    $queryRaw: vi.fn(),
     $transaction: vi.fn(),
   };
   return { prisma };
@@ -87,7 +88,7 @@ describe("Slice C — SocialOreo Post integration", () => {
     mocks.prisma.auditEvent.create.mockResolvedValue({ id: "evt-1" });
     mocks.prisma.$transaction.mockImplementation(async (arg: unknown) => {
       if (typeof arg === "function") {
-        return arg({ creditBatch: mocks.prisma.creditBatch, creditTransaction: mocks.prisma.creditTransaction });
+        return arg({ creditBatch: mocks.prisma.creditBatch, creditTransaction: mocks.prisma.creditTransaction, $queryRaw: mocks.prisma.$queryRaw });
       }
       if (Array.isArray(arg)) {
         return [mocks.prisma.creditBatch.updateMany(), { id: "tx-hold" }];

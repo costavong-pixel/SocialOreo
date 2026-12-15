@@ -1,0 +1,13 @@
+[Unit]
+Description=Run SocialOlla bounded Post and Watch worker pass (staging example)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+Persistent=true
+Unit=socialolla-worker.service
+
+[Install]
+WantedBy=timers.target
+
+# Install only after staging owner approval and a reviewed staging env.

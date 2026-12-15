@@ -1,9 +1,15 @@
 import { Prisma } from "@prisma/client";
+import { randomUUID } from "node:crypto";
 
 import { prisma } from "@/lib/db/prisma";
+import { finalizeCredits, holdKey, holdCredits, refundCredits } from "@/lib/socialolla/credits/batch-service";
+import { getOrCreatePersonalWorkspace } from "@/lib/socialolla/workspace";
 import { fetchSocialAudit } from "@/lib/providers/social/provider-router";
 import type { NormalizedSocialAuditResult, SocialPlatform, SocialProvider } from "@/lib/providers/social/types";
 import { buildPublicMetrics } from "@/lib/reports/public-metrics";
+import { executeDueWatchCapture, type WatchCaptureResult } from "@/lib/socialolla/watch/automatic-capture";
+import { normalizeWatchTarget, type WatchPlatform } from "@/lib/socialolla/watch/target-identity";
+import { buildSnapshotDelta } from "@/lib/socialolla/watch/snapshot-delta";
 import { normalizeWatchCadence, sanitizedWatchError, watchCaptureKey, watchProviderCostEstimate } from "./watch-policy";
 
 type SnapshotMetrics = {
@@ -213,86 +219,283 @@ export async function pausePublicSnapshotMonitor(input: { userId: string; monito
   });
 }
 
-export async function processDuePublicProfileSnapshots(now = new Date()) {
-  const monitors = await prisma.publicProfileMonitor.findMany({
-    where: { enabled: true, nextCaptureAt: { lte: now } },
-    orderBy: { nextCaptureAt: "asc" },
+function numericMetric(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function captureMetrics(result: WatchCaptureResult): SnapshotMetrics {
+  return {
+    followerCount: finiteInteger(numericMetric(result.metrics.followerCount)),
+    followingCount: finiteInteger(numericMetric(result.metrics.followingCount)),
+    postCount: finiteInteger(numericMetric(result.metrics.postCount)),
+    reelsCollected: finiteInteger(numericMetric(result.metrics.reelsCollected)) ?? 0,
+    totalViews: finiteInteger(numericMetric(result.metrics.totalViews)),
+    medianViews: finiteInteger(numericMetric(result.metrics.medianViews)),
+    visibleInteractions: finiteInteger(numericMetric(result.metrics.visibleInteractions)),
+    visibleInteractionRate: numericMetric(result.metrics.visibleInteractionRate),
+  };
+}
+
+async function reconcilePendingWatchSettlements(now: Date): Promise<void> {
+  const pending = await prisma.publicProfileMonitor.findMany({
+    where: { captureState: { in: ["SETTLEMENT_PENDING", "REFUND_PENDING"] }, lastCaptureKey: { not: null } },
+    orderBy: { updatedAt: "asc" },
     take: 10,
   });
-
-  for (const monitor of monitors) {
-    const cadenceHours = normalizeWatchCadence(monitor.cadenceHours) ?? 168;
-    const captureKey = watchCaptureKey(monitor.id, now, cadenceHours);
+  for (const monitor of pending) {
+    const captureKey = monitor.lastCaptureKey;
+    if (!captureKey) continue;
     try {
+      const workspace = await getOrCreatePersonalWorkspace(monitor.userId);
+      const entitlement = await prisma.entitlementSnapshot.findFirst({
+        where: { workspaceId: workspace.dbId },
+        orderBy: { validFrom: "desc" },
+      });
+      const cost = monitor.activeCaptureCost ?? entitlement?.watchCreditsPerRequest ?? 1;
+      const intent = `so:watch-capture:${monitor.id}:${captureKey}`;
+      const snapshot = await prisma.publicProfileSnapshot.findUnique({ where: { captureKey }, select: { id: true } });
+      if (snapshot) {
+        await finalizeCredits({ amount: cost, reference: `watch-capture:${monitor.id}:${captureKey}`, intent, actorAuthUserId: monitor.userId });
+      } else {
+        const hold = await prisma.creditTransaction.findUnique({ where: { idempotencyKey: holdKey(intent) }, select: { id: true } });
+        if (hold) await refundCredits({ amount: cost, reference: `watch-capture:${monitor.id}:${captureKey}`, intent, actorAuthUserId: monitor.userId });
+      }
+      const cadenceHours = normalizeWatchCadence(monitor.cadenceHours) ?? 168;
+      await prisma.publicProfileMonitor.updateMany({
+        where: { id: monitor.id, captureState: { in: ["SETTLEMENT_PENDING", "REFUND_PENDING"] }, lastCaptureKey: captureKey },
+        data: {
+          captureState: "IDLE",
+          claimToken: null,
+          claimedAt: null,
+          activeCaptureCost: null,
+          lastError: null,
+          nextCaptureAt: monitor.enabled ? nextCaptureAt(monitor.lastCapturedAt ?? now, cadenceHours) : null,
+        },
+      });
+    } catch (error) {
+      await prisma.publicProfileMonitor.updateMany({
+        where: { id: monitor.id, captureState: { in: ["SETTLEMENT_PENDING", "REFUND_PENDING"] }, lastCaptureKey: captureKey },
+        data: { lastError: sanitizedWatchError(error) },
+      });
+    }
+  }
+}
+
+export async function processDuePublicProfileSnapshots(now = new Date()) {
+  await reconcilePendingWatchSettlements(now);
+  const staleClaimBefore = new Date(now.getTime() - 15 * 60 * 1000);
+  const staleMonitors = await prisma.publicProfileMonitor.findMany({
+    where: { captureState: "PROCESSING", claimedAt: { lt: staleClaimBefore } },
+    select: { id: true, nextCaptureAt: true, cadenceHours: true },
+  });
+  for (const staleMonitor of staleMonitors) {
+    const cadenceHours = normalizeWatchCadence(staleMonitor.cadenceHours) ?? 168;
+    const captureKey = watchCaptureKey(staleMonitor.id, staleMonitor.nextCaptureAt ?? now, cadenceHours);
+    const snapshot = await prisma.publicProfileSnapshot.findUnique({ where: { captureKey }, select: { id: true } });
+    await prisma.publicProfileMonitor.updateMany({
+      where: { id: staleMonitor.id, captureState: "PROCESSING", claimedAt: { lt: staleClaimBefore } },
+      data: {
+        captureState: snapshot ? "SETTLEMENT_PENDING" : "REFUND_PENDING",
+        claimToken: null,
+        claimedAt: null,
+        lastCaptureKey: captureKey,
+        nextCaptureAt: null,
+        lastError: snapshot ? "Previous capture persisted; credit settlement requires reconciliation." : "Previous capture lease expired; credit refund requires reconciliation.",
+      },
+    });
+  }
+
+  const workerId = `watch-worker:${randomUUID()}`;
+  const store = {
+    claimDueMonitor: async (input: { now: Date; workerId: string }) => {
+      const candidate = await prisma.publicProfileMonitor.findFirst({
+        where: { enabled: true, captureState: "IDLE", nextCaptureAt: { lte: input.now } },
+        orderBy: { nextCaptureAt: "asc" },
+      });
+      if (!candidate) return null;
+
+      let target: ReturnType<typeof normalizeWatchTarget>;
+      try {
+        target = normalizeWatchTarget(candidate.platform as WatchPlatform, candidate.profileUrl);
+      } catch (error) {
+        await prisma.publicProfileMonitor.updateMany({
+          where: { id: candidate.id, captureState: "IDLE" },
+          data: { lastError: sanitizedWatchError(error), nextCaptureAt: new Date(input.now.getTime() + 24 * 60 * 60 * 1000) },
+        });
+        return null;
+      }
+
+      const cadenceHours = normalizeWatchCadence(candidate.cadenceHours) ?? 168;
+      const captureKey = watchCaptureKey(candidate.id, candidate.nextCaptureAt ?? input.now, cadenceHours);
       const existingCapture = await prisma.publicProfileSnapshot.findUnique({
         where: { captureKey },
         select: { id: true },
       });
       if (existingCapture) {
-        continue;
+        await prisma.publicProfileMonitor.updateMany({
+          where: { id: candidate.id, captureState: "IDLE" },
+          data: { nextCaptureAt: nextCaptureAt(input.now, cadenceHours), lastError: null },
+        });
+        return null;
       }
 
-      const currentMonitor = await prisma.publicProfileMonitor.findFirst({
-        where: { id: monitor.id, enabled: true },
-        select: { id: true },
+      const claimToken = `${input.workerId}:${randomUUID()}`;
+      const claimed = await prisma.publicProfileMonitor.updateMany({
+        where: { id: candidate.id, enabled: true, captureState: "IDLE", nextCaptureAt: { lte: input.now } },
+        data: { captureState: "PROCESSING", claimToken, claimedAt: input.now },
       });
-      if (!currentMonitor) continue;
+      if (claimed.count !== 1) return null;
 
-      const auditData = await fetchSocialAudit(monitor.platform as SocialPlatform, {
-        url: monitor.profileUrl,
-        limit: monitor.reelLimit,
+      const workspace = await getOrCreatePersonalWorkspace(candidate.userId);
+      const entitlement = await prisma.entitlementSnapshot.findFirst({
+        where: { workspaceId: workspace.dbId },
+        orderBy: { validFrom: "desc" },
       });
-      const metrics = snapshotMetrics(auditData);
-      const sourceUrls = auditData.videos.map((video) => video.url).filter(Boolean);
+      const captureCost = entitlement?.watchCreditsPerRequest ?? 1;
+      const costRecorded = await prisma.publicProfileMonitor.updateMany({
+        where: { id: candidate.id, captureState: "PROCESSING", claimToken },
+        data: { activeCaptureCost: captureCost },
+      });
+      if (costRecorded.count !== 1) return null;
+      return {
+        monitorId: candidate.id,
+        workspaceId: workspace.dbId,
+        captureKey,
+        target,
+        reelLimit: candidate.reelLimit,
+        costCredits: captureCost,
+        claimToken,
+      };
+    },
+    persistSnapshot: async (input: { monitor: { monitorId: string; captureKey: string; claimToken: string }; result: WatchCaptureResult }) => {
+      const monitor = await prisma.publicProfileMonitor.findUniqueOrThrow({ where: { id: input.monitor.monitorId } });
+      if (!monitor.enabled || monitor.captureState !== "PROCESSING" || monitor.claimToken !== input.monitor.claimToken) {
+        throw new Error("Watch monitor was paused or claim expired");
+      }
       const providerCostEstimate = watchProviderCostEstimate(monitor.platform, monitor.reelLimit);
-
-      const stillEnabled = await prisma.publicProfileMonitor.findFirst({
-        where: { id: monitor.id, enabled: true },
-        select: { id: true },
+      const metrics = captureMetrics(input.result);
+      const previous = await prisma.publicProfileSnapshot.findFirst({
+        where: { monitorId: monitor.id, captureKey: { not: input.monitor.captureKey } },
+        orderBy: { capturedAt: "desc" },
+        select: { capturedAt: true, followerCount: true, followingCount: true, postCount: true, reelsCollected: true, totalViews: true, medianViews: true, visibleInteractions: true, visibleInteractionRate: true },
       });
-      if (!stillEnabled) continue;
-
-      await prisma.$transaction([
-        prisma.publicProfileSnapshot.upsert({
-          where: { captureKey },
-          create: {
-            monitorId: monitor.id,
-            captureKey,
-            capturedAt: now,
-            provider: auditData.profile.provider,
-            providerCostEstimate: new Prisma.Decimal(providerCostEstimate),
-            sourceUrls,
-            ...metrics,
-          },
-          update: {
-            capturedAt: now,
-            provider: auditData.profile.provider,
-            providerCostEstimate: new Prisma.Decimal(providerCostEstimate),
-            sourceUrls,
-            ...metrics,
-          },
-        }),
-        prisma.publicProfileMonitor.update({
-          where: { id: monitor.id },
-          data: {
-            providerCostEstimate: new Prisma.Decimal(providerCostEstimate),
-            provider: auditData.profile.provider,
-            lastCapturedAt: now,
-            nextCaptureAt: nextCaptureAt(now, cadenceHours),
-            lastError: null,
-          },
-        }),
-      ]);
-    } catch (error) {
-      const lastError = sanitizedWatchError(error);
-      await prisma.publicProfileMonitor.update({
-        where: { id: monitor.id },
-        data: { lastError, nextCaptureAt: new Date(now.getTime() + 24 * 60 * 60 * 1000) },
+      const delta = buildSnapshotDelta({
+        capturedAt: input.result.capturedAt,
+        current: metrics,
+        previous: previous ? { capturedAt: previous.capturedAt, metrics: previous } : null,
       });
-    }
+      await prisma.publicProfileSnapshot.upsert({
+        where: { captureKey: input.monitor.captureKey },
+        create: {
+          monitorId: monitor.id,
+          captureKey: input.monitor.captureKey,
+          capturedAt: input.result.capturedAt,
+          provider: input.result.provider,
+          providerCostEstimate: new Prisma.Decimal(providerCostEstimate),
+          sourceUrls: input.result.sourceUrls,
+          ...metrics,
+          deltaJson: delta as object,
+        },
+        update: {
+          capturedAt: input.result.capturedAt,
+          provider: input.result.provider,
+          providerCostEstimate: new Prisma.Decimal(providerCostEstimate),
+          sourceUrls: input.result.sourceUrls,
+          ...metrics,
+          deltaJson: delta as object,
+        },
+      });
+    },
+    markCompleted: async (input: { monitor: { monitorId: string; captureKey: string; claimToken: string }; result: WatchCaptureResult }) => {
+      const monitor = await prisma.publicProfileMonitor.findUniqueOrThrow({ where: { id: input.monitor.monitorId } });
+      const cadenceHours = normalizeWatchCadence(monitor.cadenceHours) ?? 168;
+      await prisma.publicProfileMonitor.updateMany({
+        where: { id: monitor.id, captureState: "PROCESSING", claimToken: input.monitor.claimToken },
+        data: {
+          captureState: "IDLE",
+          claimToken: null,
+          claimedAt: null,
+          activeCaptureCost: null,
+          provider: input.result.provider,
+          providerCostEstimate: new Prisma.Decimal(watchProviderCostEstimate(monitor.platform, monitor.reelLimit)),
+          lastCapturedAt: input.result.capturedAt,
+          lastCaptureKey: input.monitor.captureKey,
+          nextCaptureAt: monitor.enabled ? nextCaptureAt(input.result.capturedAt, cadenceHours) : null,
+          lastError: null,
+        },
+      });
+    },
+    markFailed: async (failure: { monitorId: string; captureKey: string; claimToken: string; message: string }) => {
+      await prisma.publicProfileMonitor.updateMany({
+        where: { id: failure.monitorId, captureState: "PROCESSING", claimToken: failure.claimToken },
+        data: {
+          captureState: "IDLE",
+          claimToken: null,
+          claimedAt: null,
+          activeCaptureCost: null,
+          lastError: sanitizedWatchError(new Error(failure.message)),
+          nextCaptureAt: new Date(now.getTime() + 24 * 60 * 60 * 1000),
+        },
+      });
+    },
+    markSettlementPending: async (failure: { monitorId: string; captureKey: string; claimToken: string; message: string; capturedAt?: Date }) => {
+      const monitor = await prisma.publicProfileMonitor.findUniqueOrThrow({ where: { id: failure.monitorId } });
+      const capturedAt = failure.capturedAt ?? now;
+      const cadenceHours = normalizeWatchCadence(monitor.cadenceHours) ?? 168;
+      await prisma.publicProfileMonitor.updateMany({
+        where: { id: failure.monitorId, captureState: "PROCESSING", claimToken: failure.claimToken },
+        data: {
+          captureState: "SETTLEMENT_PENDING",
+          claimToken: null,
+          claimedAt: null,
+          lastCapturedAt: capturedAt,
+          lastCaptureKey: failure.captureKey,
+          lastError: "Watch capture succeeded; credit settlement is pending reconciliation.",
+          nextCaptureAt: monitor.enabled ? nextCaptureAt(capturedAt, cadenceHours) : null,
+        },
+      });
+    },
+  };
+
+  const credits = {
+    hold: async (input: { workspaceId: string; amount: number; intent: string }) => {
+      const result = await holdCredits({
+        internalWorkspaceId: input.workspaceId,
+        amount: input.amount,
+        reference: `watch-capture:${input.intent}`,
+        idempotencyKey: `${input.intent}:hold`,
+      });
+      return { replayed: result.replayed };
+    },
+    finalize: async (input: { workspaceId: string; amount: number; intent: string }) => {
+      await finalizeCredits({ amount: input.amount, reference: `watch-capture:${input.intent}`, intent: input.intent });
+    },
+    refund: async (input: { workspaceId: string; amount: number; intent: string }) => {
+      await refundCredits({ amount: input.amount, reference: `watch-capture:${input.intent}`, intent: input.intent });
+    },
+  };
+
+  const provider = {
+    fetch: async (input: { target: ReturnType<typeof normalizeWatchTarget>; limit: number }) => {
+      const auditData = await fetchSocialAudit(input.target.platform, { url: input.target.canonicalUrl, limit: input.limit });
+      const metrics = snapshotMetrics(auditData);
+      const serializableMetrics = Object.fromEntries(Object.entries(metrics).filter(([, value]) => value !== undefined));
+      return {
+        provider: auditData.profile.provider,
+        capturedAt: now,
+        sourceUrls: auditData.videos.map((video) => video.url).filter(Boolean),
+        metrics: serializableMetrics,
+      } satisfies WatchCaptureResult;
+    },
+  };
+
+  let processed = 0;
+  for (let index = 0; index < 10; index += 1) {
+    const outcome = await executeDueWatchCapture({ now, workerId, store, credits, provider });
+    if (outcome.status === "SKIPPED") break;
+    processed += 1;
   }
-
-  return monitors.length;
+  return processed;
 }
 
 export function buildPublicSnapshotMetrics(auditData: NormalizedSocialAuditResult) {

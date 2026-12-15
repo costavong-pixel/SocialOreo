@@ -1,0 +1,19 @@
+[Unit]
+Description=SocialOlla bounded Post and Watch worker pass (staging example)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=socialolla
+WorkingDirectory=/srv/socialolla/staging/current
+EnvironmentFile=/etc/socialolla/staging.env
+Environment=SOCIALOLLA_PROVIDER_DISABLED=true
+ExecStart=/usr/bin/npm run worker:once --silent
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/srv/socialolla/staging/current/.socialolla-media
+
+# This is an install template only. It is not applied by the repository.

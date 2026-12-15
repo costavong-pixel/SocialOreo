@@ -10,6 +10,7 @@ import { requireAdminByAuthUserId } from "@/lib/auth/roles";
 import { getOrCreatePersonalWorkspace } from "@/lib/socialolla/workspace";
 import { proposeProfile, confirmProfile, addSandboxDestination, createFirstPostAndPlan } from "@/lib/socialolla/onboarding/onboarding-actions";
 import { createPostRequest, updatePostVariant, approveAndSchedulePost, listPostRequests } from "@/lib/socialolla/post/post-actions";
+import { cancelPublishJob, reconcilePublishJob } from "@/lib/socialolla/publishing/job-service";
 import { createWatchService } from "@/lib/socialolla/watch/watch-service";
 import { runFreeDemo, type DemoResult } from "@/lib/socialolla/demo/demo-service";
 import { assistantRespond } from "@/lib/socialolla/assistant/assistant-api";
@@ -17,6 +18,9 @@ import type { AssistantDomain } from "@/lib/socialolla/assistant/assistant";
 import { normalizeLocale } from "@/lib/socialolla/i18n/locales";
 import { adminAdjustCredits, adminInspectEntitlement, adminAuditEvents, adminSetLifetimePriceCents } from "@/lib/socialolla/admin/admin-actions";
 import { selectSpendableBatch, ensureMonthlyBatch } from "@/lib/socialolla/credits/batch-service";
+import { detectMediaMimeType, mediaLimits } from "@/lib/socialolla/media/media";
+import { storeOwnedMedia } from "@/lib/socialolla/media/media-service";
+import { createLocalPrivateMediaStorage } from "@/lib/socialolla/media/local-storage";
 
 const LOCALE_COOKIE = "so_locale";
 const DEMO_VISITOR_COOKIE = "so_demo_visitor";
@@ -95,12 +99,26 @@ export async function m2FirstPostAndPlan(input: { destinationExternalId: string;
   return createFirstPostAndPlan({ authUserId: user.dbId, ...input });
 }
 
-export async function m2CreatePost(input: { destinationExternalId: string; language: string; requestedCount: number; contentIntent?: string }) {
+export async function m2UploadMedia(formData: FormData) {
+  const user = await requireUser();
+  const file = formData.get("file");
+  if (!file || typeof file !== "object" || !("arrayBuffer" in file) || typeof file.arrayBuffer !== "function") throw new Error("Choose an image or video file");
+  const candidate = file as File;
+  if (!Number.isSafeInteger(candidate.size) || candidate.size <= 0 || candidate.size > mediaLimits.videoBytes) throw new Error("Media exceeds the size limit");
+  const body = new Uint8Array(await candidate.arrayBuffer());
+  const detectedMimeType = detectMediaMimeType(body);
+  if (!detectedMimeType) throw new Error("Media type could not be verified");
+  const kind = detectedMimeType.startsWith("image/") ? "image" : "video";
+  const descriptor = await storeOwnedMedia({ authUserId: user.dbId, kind, mimeType: candidate.type || detectedMimeType, detectedMimeType, sizeBytes: body.byteLength, originalName: candidate.name || "upload", body, storage: createLocalPrivateMediaStorage() });
+  return { assetId: descriptor.assetId, kind: descriptor.kind, mimeType: descriptor.mimeType };
+}
+
+export async function m2CreatePost(input: { destinationExternalId?: string; destinationExternalIds?: readonly string[]; mediaAssetIds?: readonly string[]; language: string; requestedCount: number; contentIntent?: string }) {
   const user = await requireUser();
   return createPostRequest({ authUserId: user.dbId, confirmed: true, ...input });
 }
 
-export async function m2UpdateVariant(input: { postRequestExternalId: string; title: string; caption?: string; hashtags?: string[]; cta?: string; isFinal?: boolean }) {
+export async function m2UpdateVariant(input: { postRequestExternalId: string; variantId?: string; title: string; caption?: string; hashtags?: string[]; cta?: string; isFinal?: boolean }) {
   const user = await requireUser();
   return updatePostVariant({ authUserId: user.dbId, ...input });
 }
@@ -108,6 +126,18 @@ export async function m2UpdateVariant(input: { postRequestExternalId: string; ti
 export async function m2SchedulePost(input: { postRequestExternalId: string; scheduleAt: string; timezone: string }) {
   const user = await requireUser();
   return approveAndSchedulePost({ authUserId: user.dbId, postRequestExternalId: input.postRequestExternalId, scheduleAt: new Date(input.scheduleAt), timezone: input.timezone, confirmed: true });
+}
+
+export async function m2CancelPublishJob(jobId: string) {
+  const user = await requireUser();
+  return { canceled: await cancelPublishJob({ authUserId: user.dbId, jobId }) };
+}
+
+export async function m2ReconcilePublishJob(input: { jobId: string; provider: string; externalId?: string; url?: string; publishedAt?: string; metadata?: Record<string, unknown>; confirmed: boolean }) {
+  const user = await requireUser();
+  await requireAdminByAuthUserId(user.authUserId);
+  if (!input.externalId?.trim()) throw new Error("Provider receipt reconciliation requires an external object id");
+  return reconcilePublishJob({ authUserId: user.dbId, jobId: input.jobId, confirmed: input.confirmed, receipt: { provider: input.provider, externalId: input.externalId, url: input.url, publishedAt: input.publishedAt, metadata: input.metadata } });
 }
 
 export async function m2ListPosts() {

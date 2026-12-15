@@ -7,14 +7,19 @@ const mocks = vi.hoisted(() => {
     destination: { findFirst: vi.fn(), create: vi.fn() },
     profile: { upsert: vi.fn() },
     postRequest: { create: vi.fn(), findFirst: vi.fn(), findMany: vi.fn(), update: vi.fn() },
-    postVariant: { create: vi.fn(), findFirst: vi.fn(), update: vi.fn() },
+    postVariant: { create: vi.fn(), findFirst: vi.fn(), findMany: vi.fn(), update: vi.fn() },
     postOccurrence: { create: vi.fn(), updateMany: vi.fn() },
-    scheduleSlot: { create: vi.fn(), findMany: vi.fn() },
+    postDestination: { create: vi.fn(), findMany: vi.fn(), findFirst: vi.fn(), updateMany: vi.fn() },
+    publishJob: { findUnique: vi.fn(), create: vi.fn(), updateMany: vi.fn() },
+    publishAttempt: { create: vi.fn(), updateMany: vi.fn() },
+    providerReceipt: { upsert: vi.fn() },
+    scheduleSlot: { create: vi.fn(), update: vi.fn(), findFirst: vi.fn(), findMany: vi.fn() },
     sevenDayPlan: { create: vi.fn() },
     entitlementSnapshot: { findFirst: vi.fn() },
     creditBatch: { findMany: vi.fn(), findUnique: vi.fn(), findFirst: vi.fn(), update: vi.fn(), updateMany: vi.fn(), create: vi.fn() },
     creditTransaction: { findUnique: vi.fn(), create: vi.fn() },
     auditEvent: { create: vi.fn(), findMany: vi.fn() },
+    $queryRaw: vi.fn(),
     $transaction: vi.fn(),
   };
   return { prisma };
@@ -83,9 +88,18 @@ describe("M2 slice actions (Post / onboarding / demo / assistant / admin)", () =
     mocks.prisma.postRequest.update.mockResolvedValue({});
     mocks.prisma.postVariant.create.mockResolvedValue({ id: "v-1" });
     mocks.prisma.postVariant.findFirst.mockResolvedValue({ id: "v-1", postRequestId: "pr-1", isFinal: true });
+    mocks.prisma.postVariant.findMany.mockResolvedValue([{ id: "v-1", isFinal: true }]);
     mocks.prisma.postVariant.update.mockResolvedValue({});
     mocks.prisma.postOccurrence.create.mockResolvedValue({ id: "o-1" });
     mocks.prisma.postOccurrence.updateMany.mockResolvedValue({ count: 1 });
+    mocks.prisma.postDestination.create.mockResolvedValue({ id: "pd-1", externalId: "pdst_slice000000000", destinationId: "dst-1", variantId: "v-1", platform: "instagram" });
+    mocks.prisma.postDestination.findMany.mockResolvedValue([]);
+    mocks.prisma.scheduleSlot.findFirst.mockResolvedValue(null);
+    mocks.prisma.postDestination.findFirst.mockResolvedValue({ id: "pd-1", externalId: "pdst_slice000000000", postRequestId: "pr-1", destinationId: "dst-1", variantId: "v-1" });
+    mocks.prisma.postDestination.updateMany.mockResolvedValue({ count: 1 });
+    mocks.prisma.publishJob.findUnique.mockResolvedValue(null);
+    mocks.prisma.publishJob.create.mockResolvedValue({ id: "job-1", externalId: "pub_slice000000000", idempotencyKey: "so:job" });
+    mocks.prisma.publishJob.updateMany.mockResolvedValue({ count: 1 });
     mocks.prisma.sevenDayPlan.create.mockResolvedValue({ id: "plan-1" });
     mocks.prisma.entitlementSnapshot.findFirst.mockResolvedValue({ postCreditsPerRequest: 1, watchCreditsPerRequest: 1, includedMonthlyCredits: 20 });
     mocks.prisma.creditBatch.findMany.mockResolvedValue([BATCH]);
@@ -103,7 +117,13 @@ describe("M2 slice actions (Post / onboarding / demo / assistant / admin)", () =
     mocks.prisma.auditEvent.create.mockResolvedValue({ id: "evt-1" });
     mocks.prisma.auditEvent.findMany.mockResolvedValue([]);
     mocks.prisma.$transaction.mockImplementation(async (arg: unknown) => {
-      if (typeof arg === "function") return arg({ creditBatch: mocks.prisma.creditBatch, creditTransaction: mocks.prisma.creditTransaction });
+      if (typeof arg === "function") return arg({
+        creditBatch: mocks.prisma.creditBatch,
+        creditTransaction: mocks.prisma.creditTransaction,
+        postDestination: mocks.prisma.postDestination,
+        publishJob: mocks.prisma.publishJob,
+        $queryRaw: mocks.prisma.$queryRaw,
+      });
       if (Array.isArray(arg)) return [mocks.prisma.creditBatch.updateMany(), { id: "tx-hold" }];
       throw new Error("unexpected");
     });
