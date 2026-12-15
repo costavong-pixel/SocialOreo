@@ -2,7 +2,7 @@
 
 import { useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
-import { m2SchedulePost } from "@/app/m2-actions";
+import { m2CancelPublishJob, m2SchedulePost } from "@/app/m2-actions";
 
 const TIMEZONES = [
   "UTC",
@@ -26,6 +26,7 @@ const TIMEZONES = [
 export type DestinationShape = { externalId: string; label: string; platform: string; status: string; providerDisabled: boolean };
 export type OccurrenceShape = { id: string; status: string; scheduleAt: Date | string | null; timezone: string; destinationRef: string };
 export type SlotShape = { id: string; destinationRef: string; scheduleAt: Date | string; timezone: string; createdAt: Date | string };
+export type PublishJobShape = { id: string; externalId: string; status: string; scheduledFor: Date | string | null };
 
 function zonedToUtc(dateStr: string, timeZone: string): Date {
   const [datePart, timePart] = dateStr.split("T");
@@ -57,6 +58,7 @@ export function ScheduleControl({
   destinations,
   occurrences,
   slots,
+  jobs = [],
   providerDisabled = true,
 }: {
   postExternalId: string;
@@ -64,6 +66,7 @@ export function ScheduleControl({
   destinations: DestinationShape[];
   occurrences: OccurrenceShape[];
   slots: SlotShape[];
+  jobs?: PublishJobShape[];
   providerDisabled?: boolean;
 }) {
   const router = useRouter();
@@ -98,6 +101,20 @@ export function ScheduleControl({
       router.refresh();
     } catch (cause) {
       setResult(cause instanceof Error ? cause.message : "Could not schedule post");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function cancel(jobId: string) {
+    setBusy(true);
+    setResult(null);
+    try {
+      const outcome = await m2CancelPublishJob(jobId);
+      setResult(outcome.canceled ? "Scheduled Post canceled." : "Post could not be canceled after execution started.");
+      router.refresh();
+    } catch (cause) {
+      setResult(cause instanceof Error ? cause.message : "Could not cancel scheduled Post");
     } finally {
       setBusy(false);
     }
@@ -152,6 +169,17 @@ export function ScheduleControl({
       ) : (
         <p className="text-xs text-white/50">No scheduled slots for this post yet.</p>
       )}
+      {jobs.length > 0 ? (
+        <div className="border-t border-white/10 pt-2">
+          <p className="text-xs font-bold text-white/50">Execution jobs:</p>
+          {jobs.map((job) => (
+            <div key={job.id} className="mt-1 flex items-center justify-between gap-2 text-xs text-white/60">
+              <span>{job.externalId} · {job.status} · {job.scheduledFor ? slotDate(job.scheduledFor).toISOString() : "now"}</span>
+              {job.status === "QUEUED" ? <button type="button" disabled={busy} onClick={() => cancel(job.id)} className="rounded-full border border-white/20 px-2 py-1 font-bold hover:bg-white/10">Cancel</button> : null}
+            </div>
+          ))}
+        </div>
+      ) : null}
     </div>
   );
 }

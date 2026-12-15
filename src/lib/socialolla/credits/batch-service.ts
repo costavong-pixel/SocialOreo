@@ -1,4 +1,5 @@
 import { createHash, randomBytes } from "node:crypto";
+import { Prisma } from "@prisma/client";
 import { prisma } from "@/lib/db/prisma";
 
 function randomExternalId(prefix: string): string {
@@ -187,30 +188,34 @@ export async function holdCredits(params: {
 
   // Interactive transaction: the HOLD create rolls back if the guarded decrement
   // matches 0 (concurrent drain) — no phantom HOLD is ever persisted.
-  const transaction = await prisma.$transaction(async (tx) => {
-    const updated = await tx.creditBatch.updateMany({
-      where: { id: batch.id, remaining: { gte: params.amount } },
-      data: { remaining: { decrement: params.amount } },
+  let transaction: { id: string };
+  try {
+    transaction = await prisma.$transaction(async (tx) => {
+      const updated = await tx.creditBatch.updateMany({
+        where: { id: batch.id, remaining: { gte: params.amount } },
+        data: { remaining: { decrement: params.amount } },
+      });
+      if (updated.count === 0) throw new Error("Insufficient credits");
+      return tx.creditTransaction.create({
+        data: {
+          batchId: batch.id,
+          kind: "HOLD",
+          amount: params.amount,
+          reference: params.reference,
+          idempotencyKey: params.idempotencyKey,
+        },
+      });
     });
-    if (updated.count === 0) throw new Error("Insufficient credits");
-    return tx.creditTransaction.create({
-      data: {
-        batchId: batch.id,
-        kind: "HOLD",
-        amount: params.amount,
-        reference: params.reference,
-        idempotencyKey: params.idempotencyKey,
-      },
-    });
-  });
+  } catch (error) {
+    const isUniqueConflict = error instanceof Error && "code" in error && (error as { code?: string }).code === "P2002";
+    if (isUniqueConflict) {
+      const replay = await prisma.creditTransaction.findUnique({ where: { idempotencyKey: params.idempotencyKey } });
+      if (replay) return { held: true, replayed: true, batchExternalId: undefined as string | undefined };
+    }
+    throw error;
+  }
   await auditEvent(batch.workspaceId, "credit.hold", { batch: batch.externalId, amount: params.amount, reference: params.reference }, params.actorAuthUserId);
   return { held: true, replayed: false, transactionId: transaction.id, batchExternalId: batch.externalId };
-}
-
-async function matchingHold(intent: string) {
-  return prisma.creditTransaction.findUnique({
-    where: { idempotencyKey: holdKey(intent) },
-  });
 }
 
 /** Finalize requires a matching HOLD and refuses after a REFUND. */
@@ -220,29 +225,30 @@ export async function finalizeCredits(params: {
   intent: string;
   actorAuthUserId?: string;
 }) {
-  const hold = await matchingHold(params.intent);
-  if (!hold) throw new Error("No matching hold for finalize");
-  if (hold.amount !== params.amount) throw new Error("Finalize amount does not match hold");
-  const refunded = await prisma.creditTransaction.findUnique({
-    where: { idempotencyKey: refundKey(params.intent) },
+  const result = await prisma.$transaction(async (tx) => {
+    const hold = await tx.creditTransaction.findUnique({ where: { idempotencyKey: holdKey(params.intent) } });
+    if (!hold) throw new Error("No matching hold for finalize");
+    await tx.$queryRaw(Prisma.sql`SELECT "id" FROM "CreditTransaction" WHERE "id" = ${hold.id} FOR UPDATE`);
+    if (hold.amount !== params.amount) throw new Error("Finalize amount does not match hold");
+    const refunded = await tx.creditTransaction.findUnique({ where: { idempotencyKey: refundKey(params.intent) } });
+    if (refunded) throw new Error("Cannot finalize after refund");
+    const existing = await tx.creditTransaction.findUnique({ where: { idempotencyKey: finalizeKey(params.intent) } });
+    if (existing) return { finalized: true, replayed: true, batchId: hold.batchId };
+    await tx.creditTransaction.create({
+      data: {
+        batchId: hold.batchId,
+        kind: "FINALIZE",
+        amount: params.amount,
+        reference: params.reference,
+        idempotencyKey: finalizeKey(params.intent),
+      },
+    });
+    return { finalized: true, replayed: false, batchId: hold.batchId };
   });
-  if (refunded) throw new Error("Cannot finalize after refund");
-  const existing = await prisma.creditTransaction.findUnique({
-    where: { idempotencyKey: finalizeKey(params.intent) },
-  });
-  if (existing) return { finalized: true, replayed: true };
-  await prisma.creditTransaction.create({
-    data: {
-      batchId: hold.batchId,
-      kind: "FINALIZE",
-      amount: params.amount,
-      reference: params.reference,
-      idempotencyKey: finalizeKey(params.intent),
-    },
-  });
-  const batch = await prisma.creditBatch.findUnique({ where: { id: hold.batchId } });
+  if (result.replayed) return result;
+  const batch = await prisma.creditBatch.findUnique({ where: { id: result.batchId } });
   if (batch) await auditEvent(batch.workspaceId, "credit.finalize", { batch: batch.externalId, amount: params.amount, reference: params.reference }, params.actorAuthUserId);
-  return { finalized: true, replayed: false };
+  return result;
 }
 
 /** Refund requires a matching HOLD (no credit inflation). */
@@ -252,23 +258,20 @@ export async function refundCredits(params: {
   intent: string;
   actorAuthUserId?: string;
 }) {
-  const hold = await matchingHold(params.intent);
-  if (!hold) throw new Error("No matching hold for refund");
-  if (hold.amount !== params.amount) throw new Error("Refund amount does not match hold");
-  const finalized = await prisma.creditTransaction.findUnique({
-    where: { idempotencyKey: finalizeKey(params.intent) },
-  });
-  if (finalized) throw new Error("Cannot refund after finalize");
-  const existing = await prisma.creditTransaction.findUnique({
-    where: { idempotencyKey: refundKey(params.intent) },
-  });
-  if (existing) return { refunded: true, replayed: true };
-  await prisma.$transaction([
-    prisma.creditBatch.update({
+  const result = await prisma.$transaction(async (tx) => {
+    const hold = await tx.creditTransaction.findUnique({ where: { idempotencyKey: holdKey(params.intent) } });
+    if (!hold) throw new Error("No matching hold for refund");
+    await tx.$queryRaw(Prisma.sql`SELECT "id" FROM "CreditTransaction" WHERE "id" = ${hold.id} FOR UPDATE`);
+    if (hold.amount !== params.amount) throw new Error("Refund amount does not match hold");
+    const finalized = await tx.creditTransaction.findUnique({ where: { idempotencyKey: finalizeKey(params.intent) } });
+    if (finalized) throw new Error("Cannot refund after finalize");
+    const existing = await tx.creditTransaction.findUnique({ where: { idempotencyKey: refundKey(params.intent) } });
+    if (existing) return { refunded: true, replayed: true, batchId: hold.batchId };
+    await tx.creditBatch.update({
       where: { id: hold.batchId },
       data: { remaining: { increment: params.amount } },
-    }),
-    prisma.creditTransaction.create({
+    });
+    await tx.creditTransaction.create({
       data: {
         batchId: hold.batchId,
         kind: "REFUND",
@@ -276,11 +279,13 @@ export async function refundCredits(params: {
         reference: params.reference,
         idempotencyKey: refundKey(params.intent),
       },
-    }),
-  ]);
-  const batch = await prisma.creditBatch.findUnique({ where: { id: hold.batchId } });
+    });
+    return { refunded: true, replayed: false, batchId: hold.batchId };
+  });
+  if (result.replayed) return result;
+  const batch = await prisma.creditBatch.findUnique({ where: { id: result.batchId } });
   if (batch) await auditEvent(batch.workspaceId, "credit.refund", { batch: batch.externalId, amount: params.amount, reference: params.reference }, params.actorAuthUserId);
-  return { refunded: true, replayed: false };
+  return result;
 }
 
 /**

@@ -2,6 +2,7 @@ import { m2Workspace } from "@/app/m2-actions";
 import { prisma } from "@/lib/db/prisma";
 import { shellStateLabel } from "@/lib/socialolla/shell/shell";
 import { AddDestinationForm } from "@/components/connections/add-destination-form";
+import Link from "next/link";
 
 export const metadata = { title: "Connections — SocialOlla" };
 
@@ -20,6 +21,11 @@ export default async function ConnectionsPage() {
             <p className="text-sm text-white/60">{d.platform} · {d.accountLabel ?? ""} · {d.status} · provider-disabled</p>
           </div>
         ))}
+      </div>
+      <div className="mt-6 rounded-3xl border border-emerald-300/15 bg-emerald-400/[0.04] p-5">
+        <p className="text-sm font-bold text-emerald-100">Instagram publishing connection</p>
+        <p className="mt-1 text-sm leading-6 text-white/55">Connect an eligible professional Instagram account with the separate publishing scopes. Live provider execution remains disabled until staging acceptance is approved.</p>
+        <Link href="/api/meta/instagram/publish/connect" className="mt-4 inline-flex rounded-full border border-emerald-200/30 px-4 py-2 text-sm font-bold text-emerald-100 hover:border-emerald-200/60">Connect Instagram</Link>
       </div>
       <AddDestinationForm />
     </section>

@@ -1,0 +1,1 @@
+ALTER TYPE "WatchCaptureState" ADD VALUE 'REFUND_PENDING';

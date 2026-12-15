@@ -4,6 +4,7 @@ import { getOrCreatePersonalWorkspace } from "@/lib/socialolla/workspace";
 import { holdCredits, finalizeCredits, refundCredits, intentKey } from "@/lib/socialolla/credits/batch-service";
 import { fetchSocialAudit } from "@/lib/providers/social/provider-router";
 import { assertProviderDisabledMode } from "@/lib/providers/social/provider-guard";
+import { normalizeWatchTarget } from "@/lib/socialolla/watch/target-identity";
 
 export interface WatchCostPreview {
   estimatedCredits: number;
@@ -46,6 +47,7 @@ export function createWatchService() {
   async function run(input: WatchRunInput) {
     if (!input.confirmed) throw new Error("Protected action requires exact confirmation");
     assertProviderDisabledMode();
+    const target = normalizeWatchTarget(input.platform, input.profileUrl);
 
     const workspace = await getOrCreatePersonalWorkspace(input.authUserId);
     const entitlement = await prisma.entitlementSnapshot.findFirst({
@@ -54,10 +56,16 @@ export function createWatchService() {
     });
     const cost = entitlement?.watchCreditsPerRequest ?? 1;
 
-    const intent = intentKey(workspace.id, `watch:${input.profileUrl}`, "basic-profile-analysis");
-    const reference = `watch:${input.profileUrl}`;
+    const reportExternalId = newWatchReportExternalId();
+    // A manual run is a new billable execution even when it targets the same
+    // account as a prior run. The report id makes the hold/finalize/refund
+    // chain unique per execution instead of permanently replaying one hold.
+    const intent = intentKey(workspace.id, `watch:${target.canonicalUrl}`, `basic-profile-analysis:${reportExternalId}`);
+    const reference = `watch:${target.canonicalUrl}:${reportExternalId}`;
 
     let report: { id: string; externalId: string } | undefined;
+    let providerSucceeded = false;
+    let reportDataPersisted = false;
     try {
       // Hold inside the try so a report-creation failure refunds the hold.
       const hold = await holdCredits({
@@ -71,9 +79,9 @@ export function createWatchService() {
 
       report = await prisma.watchReport.create({
         data: {
-          externalId: newWatchReportExternalId(),
+          externalId: reportExternalId,
           workspaceId: workspace.dbId,
-          profileUrl: input.profileUrl,
+          profileUrl: target.canonicalUrl,
           platform: input.platform,
           status: "RUNNING",
           provider: "provider-disabled",
@@ -81,23 +89,38 @@ export function createWatchService() {
         },
       });
 
-      const analysis = await fetchSocialAudit(input.platform, { url: input.profileUrl, limit: 30 });
+      const analysis = await fetchSocialAudit(input.platform, { url: target.canonicalUrl, limit: 30 });
+      providerSucceeded = true;
       await prisma.watchReport.update({
         where: { id: report.id },
-        data: { status: "COMPLETED", reportJson: analysis as object, completedAt: new Date() },
+        data: { reportJson: analysis as object },
       });
+      reportDataPersisted = true;
       await finalizeCredits({ amount: cost, reference, intent, actorAuthUserId: input.authUserId });
+      await prisma.watchReport.update({
+        where: { id: report.id },
+        data: { status: "COMPLETED", completedAt: new Date() },
+      });
       return { reportExternalId: report.externalId, status: "COMPLETED", analysis };
     } catch (error) {
-      if (report && report.id) {
+      if (report && report.id && providerSucceeded && reportDataPersisted) {
+        await prisma.watchReport
+          .updateMany({
+            where: { id: report.id, status: "RUNNING" },
+            data: { status: "SETTLEMENT_PENDING" },
+          })
+          .catch(() => undefined);
+      } else if (report && report.id) {
         await prisma.watchReport
           .updateMany({
             where: { id: report.id, status: "RUNNING" },
             data: { status: "FAILED", completedAt: new Date() },
           })
           .catch(() => undefined);
+        await refundCredits({ amount: cost, reference, intent, actorAuthUserId: input.authUserId }).catch(() => undefined);
+      } else {
+        await refundCredits({ amount: cost, reference, intent, actorAuthUserId: input.authUserId }).catch(() => undefined);
       }
-      await refundCredits({ amount: cost, reference, intent, actorAuthUserId: input.authUserId }).catch(() => undefined);
       throw error;
     }
   }

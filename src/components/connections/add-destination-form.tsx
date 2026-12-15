@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { m2AddDestination, m2CreatePost, m2RunWatch, m2FirstPostAndPlan } from "@/app/m2-actions";
+import { m2AddDestination, m2CreatePost, m2RunWatch, m2FirstPostAndPlan, m2UploadMedia } from "@/app/m2-actions";
 
 export function AddDestinationForm() {
   const [platform, setPlatform] = useState("instagram");
@@ -34,8 +34,10 @@ export function AddDestinationForm() {
   );
 }
 
-export function CreatePostForm() {
+export function CreatePostForm({ destinations = [] }: { destinations?: Array<{ externalId: string; label: string; platform: string }> }) {
   const [destination, setDestination] = useState("");
+  const [selectedDestinations, setSelectedDestinations] = useState<string[]>([]);
+  const [media, setMedia] = useState<File | null>(null);
   const [result, setResult] = useState<string | null>(null);
   return (
     <form
@@ -43,16 +45,36 @@ export function CreatePostForm() {
       onSubmit={async (event) => {
         event.preventDefault();
         try {
-          const created = await m2CreatePost({ destinationExternalId: destination, language: "en", requestedCount: 10, contentIntent: "post" });
+          const refs = destinations.length ? selectedDestinations : [destination];
+          const formData = new FormData();
+          if (media) formData.append("file", media);
+          const uploaded = media ? await m2UploadMedia(formData) : null;
+          const created = await m2CreatePost({ destinationExternalId: refs[0], destinationExternalIds: refs, mediaAssetIds: uploaded ? [uploaded.assetId] : [], language: "en", requestedCount: 10, contentIntent: "post" });
           setResult(`Post ${created.postRequestId} created in REVIEW (provider-disabled).`);
         } catch (cause) {
           setResult(cause instanceof Error ? cause.message : "Failed to create post");
         }
       }}
     >
-      <label className="block text-sm font-bold" htmlFor="dst">Destination external id</label>
-      <input id="dst" value={destination} onChange={(e) => setDestination(e.target.value)} placeholder="dst_..." className="w-full rounded-2xl border border-white/15 bg-white/5 px-4 py-3 text-white" />
-      <button type="submit" className="rounded-full bg-[var(--social-blue)] px-5 py-2.5 text-sm font-extrabold text-[var(--social-ink)] hover:bg-[#cdbbff]">Create Post</button>
+      <label className="block text-sm font-bold" htmlFor="dst">Post destinations</label>
+      {destinations.length ? (
+        <div className="grid gap-2 rounded-2xl border border-white/10 bg-white/5 p-3">
+          {destinations.map((item) => (
+            <label className="flex items-center gap-2 text-sm text-white/75" key={item.externalId}>
+              <input
+                type="checkbox"
+                checked={selectedDestinations.includes(item.externalId)}
+                onChange={(event) => setSelectedDestinations((current) => event.target.checked ? [...current, item.externalId] : current.filter((value) => value !== item.externalId))}
+              />
+              <span>{item.label} ({item.platform})</span>
+            </label>
+          ))}
+          <p className="text-xs text-white/45">Each selected destination receives its own platform job and status.</p>
+        </div>
+      ) : <input id="dst" value={destination} onChange={(e) => setDestination(e.target.value)} placeholder="dst_..." className="w-full rounded-2xl border border-white/15 bg-white/5 px-4 py-3 text-white" />}
+      <button type="submit" disabled={destinations.length ? selectedDestinations.length === 0 : !destination.trim()} className="rounded-full bg-[var(--social-blue)] px-5 py-2.5 text-sm font-extrabold text-[var(--social-ink)] hover:bg-[#cdbbff] disabled:opacity-50">Create Post</button>
+      <label className="grid gap-1 text-xs font-bold text-white/60" htmlFor="post-media">Image or video (verified before storage)</label>
+      <input id="post-media" type="file" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/quicktime,video/webm" onChange={(event) => setMedia(event.target.files?.[0] ?? null)} className="w-full rounded-2xl border border-white/15 bg-white/5 px-3 py-2 text-sm text-white" />
       {result && <p role="status" className="text-sm text-white/70">{result}</p>}
     </form>
   );

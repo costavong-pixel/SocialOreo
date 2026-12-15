@@ -25,17 +25,16 @@ const variant = {
 describe("VariantEditor", () => {
   afterEach(() => vi.clearAllMocks());
 
-  it("renders the returned variant fields and shows variants returned", () => {
-    render(<VariantEditor postExternalId="req_1" variants={[variant]} />);
+  it("renders the returned variant fields", () => {
+    render(<VariantEditor postExternalId="req_1" variant={variant} />);
 
     expect((screen.getByLabelText("Title") as HTMLInputElement).value).toBe("Draft title (en)");
-    expect(screen.getByText(/Draft title \(en\)/)).toBeTruthy();
-    expect(screen.getByText(/instagram · draft/)).toBeTruthy();
+    expect(screen.getByText(/still needs review/)).toBeTruthy();
   });
 
   it("calls m2UpdateVariant with the edited fields and marks final", async () => {
     m2UpdateVariantMock.mockResolvedValue({ updated: true });
-    render(<VariantEditor postExternalId="req_1" variants={[variant]} />);
+    render(<VariantEditor postExternalId="req_1" variant={variant} />);
 
     fireEvent.change(screen.getByLabelText("Title"), { target: { value: "New title" } });
     fireEvent.change(screen.getByLabelText("Hashtags (comma separated)"), { target: { value: "#coffee, #baking" } });
@@ -46,6 +45,7 @@ describe("VariantEditor", () => {
     expect(await screen.findByText(/Variant updated and marked final/)).toBeTruthy();
     expect(m2UpdateVariantMock).toHaveBeenCalledWith({
       postRequestExternalId: "req_1",
+      variantId: "v-1",
       title: "New title",
       caption: "Provider-disabled draft caption.",
       hashtags: ["#coffee", "#baking"],
@@ -57,7 +57,7 @@ describe("VariantEditor", () => {
 
   it("surfaces update failures instead of swallowing them", async () => {
     m2UpdateVariantMock.mockRejectedValue(new Error("Variant not found"));
-    render(<VariantEditor postExternalId="req_1" variants={[variant]} />);
+    render(<VariantEditor postExternalId="req_1" variant={variant} />);
 
     fireEvent.click(screen.getByRole("button", { name: "Update variant" }));
 

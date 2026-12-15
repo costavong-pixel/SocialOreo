@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => {
     creditTransaction: { findUnique: vi.fn(), create: vi.fn() },
     auditEvent: { create: vi.fn() },
     watchReport: { create: vi.fn(), update: vi.fn(), updateMany: vi.fn(), findMany: vi.fn() },
+    $queryRaw: vi.fn(),
     $transaction: vi.fn(),
   };
   return { prisma };
@@ -64,7 +65,7 @@ describe("Slice D — credit-gated provider-disabled Watch", () => {
     mocks.prisma.watchReport.updateMany.mockResolvedValue({ count: 1 });
     mocks.prisma.watchReport.findMany.mockResolvedValue([]);
     mocks.prisma.$transaction.mockImplementation(async (arg: unknown) => {
-      if (typeof arg === "function") return arg({ creditBatch: mocks.prisma.creditBatch, creditTransaction: mocks.prisma.creditTransaction });
+      if (typeof arg === "function") return arg({ creditBatch: mocks.prisma.creditBatch, creditTransaction: mocks.prisma.creditTransaction, $queryRaw: mocks.prisma.$queryRaw });
       if (Array.isArray(arg)) return [mocks.prisma.creditBatch.updateMany(), { id: "tx-hold" }];
       throw new Error("unexpected");
     });
@@ -83,6 +84,14 @@ describe("Slice D — credit-gated provider-disabled Watch", () => {
     await expect(
       createWatchService().run({ authUserId: "user-1", profileUrl: "https://www.instagram.com/x/", platform: "instagram", confirmed: true }),
     ).rejects.toThrow("Live provider calls are disabled");
+  });
+
+  it("rejects non-social or non-public target URLs before holding credits", async () => {
+    const { createWatchService } = await import("./watch-service");
+    await expect(
+      createWatchService().run({ authUserId: "user-1", profileUrl: "http://127.0.0.1/admin", platform: "instagram", confirmed: true }),
+    ).rejects.toThrow("social account URL");
+    expect(mocks.prisma.creditTransaction.create).not.toHaveBeenCalled();
   });
 
   it("holds, runs the provider-disabled fixture, and finalizes on success", async () => {

@@ -13,6 +13,7 @@ describe("Watch release policy", () => {
   it("produces a stable capture key and visible provider estimate", () => {
     const captureAt = new Date("2026-07-31T12:00:00.000Z");
     expect(watchCaptureKey("monitor-1", captureAt, WATCH_CADENCE_HOURS.WEEKLY)).toBe(watchCaptureKey("monitor-1", captureAt, WATCH_CADENCE_HOURS.WEEKLY));
+    expect(watchCaptureKey("monitor-1", captureAt, WATCH_CADENCE_HOURS.WEEKLY)).not.toBe(watchCaptureKey("monitor-1", new Date(captureAt.getTime() + 24 * 60 * 60 * 1000), WATCH_CADENCE_HOURS.WEEKLY));
     expect(watchProviderCostEstimate("instagram", 30)).toBe(0.05);
     expect(watchProviderCostEstimate("youtube", 30)).toBe(0);
   });
